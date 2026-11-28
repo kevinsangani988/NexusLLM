@@ -38,6 +38,9 @@ MarkupSafe==3.0.4
 multidict==7.2.1
 openai==3.51.0
 opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-exporter-otlp-proto-grpc==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
 packaging==26.3
 propcache==0.5.4
 pydantic==2.14.3

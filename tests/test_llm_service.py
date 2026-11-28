@@ -142,3 +142,79 @@ async def test_cache_response_uses_full_ttl():
         "cached answer",
         ex=CACHE_TTL_SECONDS,
     )
+
+
+@pytest.mark.asyncio
+async def test_stream_response_uses_fallback_on_primary_failure(monkeypatch):
+    primary_called = False
+    fallback_called = False
+
+    async def mock_fallback_chunks():
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="Fallback stream content"))],
+            usage=None,
+            model_dump=lambda: {"choices": [{"delta": {"content": "Fallback stream content"}}]},
+        )
+
+    async def mock_acompletion(*args, **kwargs):
+        nonlocal primary_called, fallback_called
+        model = kwargs.get("model")
+        if model == "primary-model":
+            primary_called = True
+            raise ConnectionError("Primary model streaming connection failed")
+        elif model == "fallback-model":
+            fallback_called = True
+            return mock_fallback_chunks()
+        raise ValueError(f"Unexpected model: {model}")
+
+    monkeypatch.setattr(llm_service, "acompletion", mock_acompletion)
+    monkeypatch.setattr(llm_service.settings, "fallback_registry", {"primary-model": "fallback-model"})
+
+    output = [
+        item
+        async for item in llm_service.stream_response(
+            model="primary-model",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+    ]
+
+    assert primary_called is True
+    assert fallback_called is True
+    assert any("Fallback stream content" in item for item in output)
+    assert output[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_streaming_sets_fallback_headers(monkeypatch):
+    from app.schemas.chat import ChatRequest
+    from fastapi.responses import StreamingResponse
+
+    async def mock_fallback_chunks():
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="Fallback stream content"))],
+            usage=None,
+            model_dump=lambda: {"choices": [{"delta": {"content": "Fallback stream content"}}]},
+        )
+
+    async def mock_acompletion(*args, **kwargs):
+        model = kwargs.get("model")
+        if model == "primary-model":
+            raise ConnectionError("Primary model failed")
+        elif model == "fallback-model":
+            return mock_fallback_chunks()
+        raise ValueError(f"Unexpected model: {model}")
+
+    monkeypatch.setattr(llm_service, "acompletion", mock_acompletion)
+    monkeypatch.setattr(llm_service.settings, "fallback_registry", {"primary-model": "fallback-model"})
+
+    req = ChatRequest(
+        model="primary-model",
+        messages=[{"role": "user", "content": "test"}],
+        stream=True,
+    )
+    res = await llm_service._chat_completions(req)
+    assert isinstance(res, StreamingResponse)
+    assert res.headers["X-Fallback-Used"] == "true"
+    assert res.headers["X-Attempted-Model"] == "fallback-model"
+    assert res._fallback_used is True
+    assert res._attempted_model == "fallback-model"

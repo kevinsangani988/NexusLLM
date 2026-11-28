@@ -1,9 +1,11 @@
 import uuid
+import time
+import litellm
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 import json
 from app.schemas.chat import ChatRequest, ChatResponse
-from app.services.llm_service import _chat_completions
+from app.services.llm_service import _chat_completions, stream_response
 from app.logger import logger
 from app.services.router import select_model
 from app.core.redis import get_redis
@@ -15,8 +17,12 @@ from app.services.rate_limit import (
     record_tpm_usage,
 )
 from app.services.semantic_cache import lookup_semantic_cache, store_semantic_cache
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+from app.core.config import settings
 
 router = APIRouter()
+tracer = trace.get_tracer("nexusllm.chat")
 
 async def chat(
     model: str | None,
@@ -54,31 +60,69 @@ async def chat(
         x_api_key="kevin",
     )
 
-    fallback_used = result.get("_fallback_used", False) if isinstance(result, dict) else False
-    attempted_model = result.get("_attempted_model", request.model) if isinstance(result, dict) else request.model
+    fallback_used = (
+        result.get("_fallback_used", False)
+        if isinstance(result, dict)
+        else getattr(result, "_fallback_used", False)
+    )
+    attempted_model = (
+        result.get("_attempted_model", request.model)
+        if isinstance(result, dict)
+        else getattr(result, "_attempted_model", request.model)
+    )
     return result, request.model, reason, request.routing_strategy, fallback_used, attempted_model
 
+
+async def resolve_route(requested_model: str, messages: list[dict]):
+    fallback_val = settings.fallback_registry.get(requested_model)
+    if isinstance(fallback_val, str):
+        fallbacks = [fallback_val]
+    elif isinstance(fallback_val, list):
+        fallbacks = fallback_val
+    else:
+        fallbacks = []
+    return requested_model, fallbacks
+
+
+async def set_cached_completion(redis: Redis | None, cache_key: str | None, text: str, model: str | None = None, messages: list[dict] | None = None):
+    if redis is not None and cache_key is not None and text:
+        await cache_response(redis, cache_key, text)
+    if model and messages and text:
+        await store_semantic_cache(model, messages, text)
 
 @router.post("/v1/chat")
 async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis)):
     request_id = str(uuid.uuid4())
+    root_span = trace.get_current_span()
 
     temperature = request.temperature
     use_cache = temperature <= 0.2
-
-    resolved_model = request.model
+    requested_model = request.model
     reason = request.reason
-    if not resolved_model:
-        model_info = select_model(request.message or "")
-        resolved_model = model_info["model"]
-        reason = model_info["reason"]
-    request.model = resolved_model
 
-    cache_messages = (
+    messages = (
         [{"role": "user", "content": request.message}]
         if request.message is not None
         else [message.model_dump() for message in request.messages]
     )
+
+    resolved_model = requested_model
+    if not resolved_model:
+        model_info = select_model(request.message or "")
+        resolved_model = model_info["model"]
+        reason = model_info["reason"]
+
+    with tracer.start_as_current_span("model_router") as router_span:
+        selected_model, fallbacks = await resolve_route(resolved_model, messages)
+        router_span.set_attribute("llm.requested_model", requested_model or "auto")
+        router_span.set_attribute("llm.selected_model", selected_model)
+        if root_span and root_span.is_recording():
+            root_span.set_attribute("llm.selected_model", selected_model)
+
+    resolved_model = selected_model
+    request.model = resolved_model
+
+    cache_messages = messages
     cache_prompt = next(
         (
             message["content"]
@@ -99,97 +143,139 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
         else None
     )
     cache_type = "none"
+    cached_response = None
 
-    if use_cache and redis is not None and cache_key is not None:
-        cached_response = await get_cached_response(redis, cache_key)
-        if cached_response is not None:
-            cache_type = "exact"
-        else:
-            cached_response = await lookup_semantic_cache(resolved_model, cache_messages)
+    with tracer.start_as_current_span("redis_cache_check") as cache_span:
+        cache_span.set_attribute("cache.enabled", use_cache)
+
+        if use_cache and redis is not None and cache_key is not None:
+            cached_response = await get_cached_response(redis, cache_key)
             if cached_response is not None:
-                cache_type = "semantic"
+                cache_type = "exact"
+            else:
+                cached_response = await lookup_semantic_cache(resolved_model, cache_messages)
+                if cached_response is not None:
+                    cache_type = "semantic"
 
-        if cached_response is not None:
-            logger.info(f"Cache hit for request_id: {request_id}, model: {resolved_model}")
-            if not request.stream:
-                return {
-                    "model": resolved_model,
-                    "choices": [{"message": {"role": "assistant", "content": cached_response}}],
-                    "cached": True,
-                    "cache_type": cache_type,
-                }
-            async def cached_sse():
-                yield f"data: {json.dumps({'choices': [{'delta': {'content': cached_response}}]})}\n\n"
-                yield "data: [DONE]\n\n"
-            return StreamingResponse(
-                cached_sse(),
-                media_type="text/event-stream",
-                headers={"X-Cache-Type": cache_type},
-            )
+        cache_hit = cached_response is not None
+        cache_span.set_attribute("cache.hit", cache_hit)
+        cache_span.set_attribute("cache.type", cache_type)
+        if root_span and root_span.is_recording():
+            root_span.set_attribute("cache.hit", cache_hit)
 
+    if cached_response is not None:
+        logger.info(f"Cache hit for request_id: {request_id}, model: {resolved_model}")
 
-    if request.message is not None:
-        if request.routing_strategy == "manual":
-            chat_result = await chat(resolved_model, request.message, "manual", temperature=temperature, stream=request.stream, use_cache=use_cache, redis=redis)
-        else:
-            chat_result = await chat(resolved_model, request.message, "auto", temperature=temperature, stream=request.stream, use_cache=use_cache, redis=redis)
-        if isinstance(chat_result, tuple):
-            result, model, reason, routing_strategy, fallback_used, attempted_model = chat_result
-        else:
-            result = chat_result
-            model = resolved_model
-            reason = "manual"
-            routing_strategy = request.routing_strategy
-            fallback_used = False
-            attempted_model = resolved_model
-    else:
-        result = await _chat_completions(
-            request,
-            redis=redis,
-            cache_key=cache_key,
+        if not request.stream:
+            return {
+                "model": resolved_model,
+                "choices": [{"message": {"role": "assistant", "content": cached_response}}],
+                "cached": True,
+                "cache_type": cache_type,
+            }
+
+        async def cached_sse():
+            yield f"data: {json.dumps({'choices': [{'delta': {'content': cached_response}}]})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            cached_sse(),
+            media_type="text/event-stream",
+            headers={"X-Cache-Type": cache_type},
         )
-        fallback_used = result.get("_fallback_used", False) if isinstance(result, dict) else False
-        attempted_model = result.get("_attempted_model", request.model) if isinstance(result, dict) else request.model
-        model = attempted_model or request.model
-        reason = request.reason
-        routing_strategy = request.routing_strategy
 
-    if isinstance(result, StreamingResponse):
-        result.headers["X-Cache-Type"] = cache_type
-        return result
+    
 
-    if isinstance(result, str):
-        assistant_text = result
-        usage = {}
-    elif isinstance(result, dict):
-        assistant_text = result["choices"][0]["message"]["content"]
-        usage = result.get("usage") or {}
-    else:
-        assistant_text = result.choices[0].message.content
-        usage = getattr(result, "usage", None) or {}
+    fallbacks = [fallbacks] if isinstance(fallbacks, str) else (fallbacks or [])
+    candidate_models = [selected_model] + fallbacks
 
-    if use_cache and redis is not None and cache_key is not None:
-        await cache_response(redis, cache_key, assistant_text)
-        await store_semantic_cache(resolved_model, cache_messages, assistant_text)
+    with tracer.start_as_current_span("litellm_provider_call") as provider_span:
+        provider_start = time.perf_counter()
+        last_err = None
 
-    if isinstance(usage, dict):
-        input_tokens = usage.get("prompt_tokens", 0)
-        output_tokens = usage.get("completion_tokens", 0)
-    else:
-        input_tokens = getattr(usage, "prompt_tokens", 0)
-        output_tokens = getattr(usage, "completion_tokens", 0)
+        for idx, candidate in enumerate(candidate_models):
+            fallback_used = idx > 0
+            try:
+                provider_span.set_attribute("llm.provider_model", candidate)
+                provider_span.set_attribute("llm.fallback_used", fallback_used)
+                if root_span and root_span.is_recording():
+                    root_span.set_attribute("llm.fallback_used", fallback_used)
 
-    logger.info(
-        f"Request ID: {request_id}, Model: {request.model}, "
-        f"input_tokens: {input_tokens}, output_tokens: {output_tokens}"
-    )
+                if request.stream:
+                    resp = await litellm.acompletion(
+                        model=candidate,
+                        messages=messages,
+                        temperature=temperature,
+                        stream=True,
+                        stream_options={"include_usage": True},
+                    )
+                    provider_span.set_attribute(
+                        "llm.provider_duration_ms",
+                        round((time.perf_counter() - provider_start) * 1000, 2),
+                    )
+                    provider_span.set_status(Status(StatusCode.OK))
+                    return StreamingResponse(
+                        stream_response(
+                            model=candidate,
+                            messages=messages,
+                            temperature=temperature,
+                            redis=redis,
+                            cache_key=cache_key,
+                            cache_model=candidate,
+                            response_stream=resp,
+                            fallback_used=fallback_used,
+                            attempted_model=candidate,
+                        ),
+                        media_type="text/event-stream",
+                        headers={
+                            "X-Cache-Type": cache_type,
+                            "X-Fallback-Used": str(fallback_used).lower(),
+                            "X-Attempted-Model": candidate,
+                        },
+                    )
 
-    return ChatResponse(
-        request_id=request_id,
-        model=attempted_model or model,
-        response=assistant_text,
-        routing_strategy=routing_strategy,
-        routing_reason = reason,
-        fallback_used=fallback_used,
-        cache_type=cache_type,
-    )
+                resp = await litellm.acompletion(
+                    model=candidate,
+                    messages=messages,
+                    temperature=temperature,
+                )
+                provider_span.set_attribute(
+                    "llm.provider_duration_ms",
+                    round((time.perf_counter() - provider_start) * 1000, 2),
+                )
+                provider_span.set_status(Status(StatusCode.OK))
+
+                text = resp.choices[0].message.content if hasattr(resp, "choices") else (resp.get("choices", [{}])[0].get("message", {}).get("content", "") if isinstance(resp, dict) else str(resp))
+                if temperature <= 0.2 and text:
+                    await set_cached_completion(redis, cache_key, text, model=candidate, messages=messages)
+
+                if hasattr(resp, "model_dump"):
+                    resp_dict = resp.model_dump()
+                elif isinstance(resp, dict):
+                    resp_dict = resp
+                else:
+                    resp_dict = {
+                        "choices": [{"message": {"role": "assistant", "content": text}}],
+                        "model": candidate,
+                    }
+
+                resp_dict["request_id"] = request_id
+                resp_dict["response"] = text
+                resp_dict["fallback_used"] = fallback_used
+                resp_dict["routing_strategy"] = request.routing_strategy
+                resp_dict["routing_reason"] = reason
+                resp_dict["cache_type"] = cache_type
+                return resp_dict
+
+            except Exception as exc:
+                last_err = exc
+                provider_span.record_exception(exc)
+
+        provider_span.set_attribute(
+            "llm.provider_duration_ms",
+            round((time.perf_counter() - provider_start) * 1000, 2),
+        )
+        provider_span.set_status(Status(StatusCode.ERROR, str(last_err)))
+        if root_span and root_span.is_recording():
+            root_span.set_status(Status(StatusCode.ERROR, "All LLM providers failed"))
+        raise last_err

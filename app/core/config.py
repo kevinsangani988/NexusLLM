@@ -6,7 +6,6 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     default_timeout_seconds: float = 60.0
 
-    # Logical model aliases mapped to LiteLLM provider strings
     model_registry: dict[str, str] = {
         "local-small": "ollama_chat/qwen2.5:1.5b",
         "openrouter": "openrouter/nvidia/nemotron-3.5-super-vl:free",

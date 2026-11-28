@@ -1,5 +1,6 @@
 import json
 from time import perf_counter
+from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from litellm import acompletion
@@ -23,7 +24,10 @@ async def stream_response(
     redis: Redis | None = None,
     cache_key: str | None = None,
     cache_model: str | None = None,
-    x_api_key: str = "kevin"
+    x_api_key: str = "kevin",
+    response_stream: Any | None = None,
+    fallback_used: bool = False,
+    attempted_model: str | None = None,
 ):
     time_to_first_token = None
     start_time = perf_counter()
@@ -31,62 +35,116 @@ async def stream_response(
     token_count = 0
     last_token_time = start_time
 
-
     fallback_model = settings.fallback_registry.get(model)
-    result = await complete_with_fallback(
-        acompletion,
-        model=model,
-        fallback_model=fallback_model,
-        messages=messages,
-        stream=True,
-        temperature=temperature,
-        stream_options={"include_usage": True},
-        redis=redis,
-        x_api_key=x_api_key,
-    )
-    response = result.response
+    if response_stream is None:
+        result = await complete_with_fallback(
+            acompletion,
+            model=model,
+            fallback_model=fallback_model,
+            messages=messages,
+            stream=True,
+            temperature=temperature,
+            stream_options={"include_usage": True},
+            redis=redis,
+            x_api_key=x_api_key,
+        )
+        response = result.response
+        fallback_used = result.fallback_used
+        attempted_model = result.attempted_model
+    else:
+        response = response_stream
+        attempted_model = attempted_model or model
+
     chunks: list[str] = []
 
-    async for chunk in response:
-        chunk_usage = getattr(chunk, "usage", None)
-        if chunk_usage and getattr(chunk_usage, "total_tokens", None):
-            total_tokens = chunk_usage.total_tokens
-            if redis is not None:
-                await record_tpm_usage(redis, x_api_key, total_tokens)
+    try:
+        async for chunk in response:
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage and getattr(chunk_usage, "total_tokens", None):
+                total_tokens = chunk_usage.total_tokens
+                if redis is not None:
+                    await record_tpm_usage(redis, x_api_key, total_tokens)
 
-        choices = getattr(chunk, "choices", None) or []
-        if not choices:
-            continue
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
 
-        delta = getattr(choices[0], "delta", None)
-        content = getattr(delta, "content", None) if delta is not None else None
+            delta = getattr(choices[0], "delta", None)
+            content = getattr(delta, "content", None) if delta is not None else None
 
-        if content:
-            chunks.append(content)
-            now = perf_counter()
-            if time_to_first_token is None:
-                time_to_first_token = (now - start_time) * 1000
-            else:
-                token_latency.append((now - last_token_time) * 1000)
+            if content:
+                chunks.append(content)
+                now = perf_counter()
+                if time_to_first_token is None:
+                    time_to_first_token = (now - start_time) * 1000
+                else:
+                    token_latency.append((now - last_token_time) * 1000)
 
-            token_count += 1
-            last_token_time = now
-            yield f"data: {json.dumps(chunk.model_dump())}\n\n"
+                token_count += 1
+                last_token_time = now
+                yield f"data: {json.dumps(chunk.model_dump())}\n\n"
+    except Exception as stream_err:
+        # If primary stream failed before producing any tokens and fallback wasn't already used, try fallback model
+        if not chunks and not fallback_used and fallback_model and fallback_model != model:
+            logger.warning(
+                f"Stream failed before first token for {model}: {stream_err}. Attempting fallback to {fallback_model}."
+            )
+            fallback_used = True
+            attempted_model = fallback_model
+            try:
+                fallback_stream = await acompletion(
+                    model=fallback_model,
+                    messages=messages,
+                    stream=True,
+                    temperature=temperature,
+                    stream_options={"include_usage": True},
+                )
+                async for chunk in fallback_stream:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage and getattr(chunk_usage, "total_tokens", None):
+                        total_tokens = chunk_usage.total_tokens
+                        if redis is not None:
+                            await record_tpm_usage(redis, x_api_key, total_tokens)
+
+                    choices = getattr(chunk, "choices", None) or []
+                    if not choices:
+                        continue
+
+                    delta = getattr(choices[0], "delta", None)
+                    content = getattr(delta, "content", None) if delta is not None else None
+
+                    if content:
+                        chunks.append(content)
+                        now = perf_counter()
+                        if time_to_first_token is None:
+                            time_to_first_token = (now - start_time) * 1000
+                        else:
+                            token_latency.append((now - last_token_time) * 1000)
+
+                        token_count += 1
+                        last_token_time = now
+                        yield f"data: {json.dumps(chunk.model_dump())}\n\n"
+            except Exception as fb_err:
+                logger.error(f"Fallback stream failed for {fallback_model}: {fb_err}")
+                raise fb_err
+        else:
+            logger.error(f"Stream error after {token_count} tokens: {stream_err}")
+            raise stream_err
 
     yield "data: [DONE]\n\n"
 
     if redis is not None and cache_key is not None and chunks:
         full_response = "".join(chunks)
         await cache_response(redis, cache_key, full_response)
-        await store_semantic_cache(cache_model or model, messages, full_response)
+        await store_semantic_cache(cache_model or attempted_model or model, messages, full_response)
 
     total_duration_ms = (perf_counter() - start_time) * 1000
     avg_itl = sum(token_latency) / len(token_latency) if token_latency else 0.0
     ttft_display = f"{time_to_first_token:.2f}ms" if time_to_first_token is not None else "N/A"
 
     logger.info(
-        f"Stream Metrics | Model: {model} | Tokens: {token_count} | "
-        f"TTFT: {ttft_display} | Avg ITL: {avg_itl:.2f}ms | "
+        f"Stream Metrics | Model: {attempted_model or model} | Fallback: {fallback_used} | "
+        f"Tokens: {token_count} | TTFT: {ttft_display} | Avg ITL: {avg_itl:.2f}ms | "
         f"Total: {total_duration_ms:.2f}ms"
     )
     
@@ -121,7 +179,26 @@ async def _chat_completions(
         await check_tpm_limit(redis, x_api_key, tpm_limit=100_000)
 
     if payload.stream:
-        return StreamingResponse(
+        fallback_model = settings.fallback_registry.get(resolved_model)
+        try:
+            stream_result = await complete_with_fallback(
+                acompletion,
+                model=resolved_model,
+                fallback_model=fallback_model,
+                messages=formatted_messages,
+                stream=True,
+                temperature=payload.temperature,
+                stream_options={"include_usage": True},
+                redis=redis,
+                x_api_key=x_api_key,
+            )
+            response_stream = stream_result.response
+            fallback_used = stream_result.fallback_used
+            attempted_model = stream_result.attempted_model
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        res = StreamingResponse(
             stream_response(
                 model=resolved_model,
                 messages=formatted_messages,
@@ -129,9 +206,20 @@ async def _chat_completions(
                 redis=redis,
                 cache_key=cache_key,
                 cache_model=payload.model or resolved_model,
+                x_api_key=x_api_key,
+                response_stream=response_stream,
+                fallback_used=fallback_used,
+                attempted_model=attempted_model,
             ),
             media_type="text/event-stream",
+            headers={
+                "X-Fallback-Used": str(fallback_used).lower(),
+                "X-Attempted-Model": attempted_model,
+            },
         )
+        res._fallback_used = fallback_used
+        res._attempted_model = attempted_model
+        return res
 
     start_time = perf_counter()
     try:

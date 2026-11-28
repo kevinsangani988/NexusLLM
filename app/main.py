@@ -3,6 +3,7 @@ from app.api.chat import router as chat_router
 from time import time
 from app.logger import logger
 from app.core.redis import lifespan
+from app.core.telementry import setup_telementry
 
 app = FastAPI(lifespan=lifespan)
 
@@ -23,3 +24,6 @@ def health_check():
 @app.get("/health")
 def health():
     return {"status": "healthy"}
+
+
+setup_telementry(app)
