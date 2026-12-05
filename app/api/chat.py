@@ -20,6 +20,7 @@ from app.services.semantic_cache import lookup_semantic_cache, store_semantic_ca
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 from app.core.config import settings
+from app.core.metrics import REQUESTS
 
 router = APIRouter()
 tracer = trace.get_tracer("nexusllm.chat")
@@ -200,6 +201,8 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
         cache_span.set_attribute("cache.type", cache_type)
         if root_span and root_span.is_recording():
             root_span.set_attribute("cache.hit", cache_hit)
+
+    REQUESTS.labels(cache_type=cache_type).inc()
 
     if cached_response is not None:
         logger.info(f"Cache hit for request_id: {request_id}, model: {resolved_model}")

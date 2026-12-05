@@ -71,3 +71,4 @@ redis==8.1.0
 redisvl==0.33.0
 sentence-transformers==6.3.0
 opentelemetry-exporter-otlp-proto-http==1.45.2
+prometheus-client==0.26.0
