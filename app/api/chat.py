@@ -106,6 +106,10 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
         else [message.model_dump() for message in request.messages]
     )
 
+    if redis is not None:
+        await check_rpm_limit(redis, "kevin")
+        await check_tpm_limit(redis, "kevin")
+
     resolved_model = requested_model
     if not resolved_model:
         model_info = select_model(request.message or "")

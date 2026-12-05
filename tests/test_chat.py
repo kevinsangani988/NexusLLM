@@ -1,8 +1,22 @@
+from types import SimpleNamespace
+
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def no_rate_limit(monkeypatch):
+    """Keep tests off the real Redis limiter; individual tests can override this."""
+
+    async def allow(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.api.chat.check_rpm_limit", allow)
+    monkeypatch.setattr("app.api.chat.check_tpm_limit", allow)
 
 
 @pytest.mark.asyncio
@@ -186,3 +200,37 @@ def test_exact_cache_key_includes_full_message_history(monkeypatch):
 
     assert len(cache_keys) == 2
     assert cache_keys[0] != cache_keys[1]
+
+
+def test_chat_rate_limited(monkeypatch):
+    llm_calls = []
+
+    async def over_limit(*args, **kwargs):
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded",
+            headers={"Retry-After": "30"},
+        )
+
+    async def fake_llm(*args, **kwargs):
+        llm_calls.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="fake answer"))],
+            model=kwargs.get("model"),
+        )
+
+    monkeypatch.setattr("app.api.chat.check_rpm_limit", over_limit)
+    monkeypatch.setattr("app.api.chat.litellm.acompletion", fake_llm)
+
+    response = client.post(
+        "/v1/chat",
+        json={
+            "model": "ollama_chat/qwen2.5:1.5b",
+            "message": "Hello",
+            "temperature": 0.7,
+        },
+    )
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "30"
+    assert llm_calls == []
