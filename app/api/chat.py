@@ -1,7 +1,7 @@
 import uuid
 import time
 import litellm
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 import json
 from app.schemas.chat import ChatRequest, ChatResponse
@@ -324,4 +324,9 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
         provider_span.set_status(Status(StatusCode.ERROR, str(last_err)))
         if root_span and root_span.is_recording():
             root_span.set_status(Status(StatusCode.ERROR, "All LLM providers failed"))
-        raise last_err
+        # A provider failure is an upstream problem, not a crash in the gateway.
+        status_code = 429 if isinstance(last_err, litellm.RateLimitError) else 502
+        raise HTTPException(
+            status_code=status_code,
+            detail=f"All model providers failed: {type(last_err).__name__}",
+        ) from last_err

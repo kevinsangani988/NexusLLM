@@ -21,7 +21,15 @@ services:
       - ./grafana/provisioning/datasources/tempo.yaml:/etc/grafana/provisioning/datasources/tempo.yaml:ro
     ports:
       - "127.0.0.1:3000:3000"
+  prometheus:
+    image: prom/prometheus
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/grafana_token:/etc/prometheus/grafana_token:ro
+    ports:
+      - "127.0.0.1:9090:9090"
 
 volumes:
   tempo-data:
   grafana-data:
+  prometheus-data:

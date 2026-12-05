@@ -11,3 +11,4 @@ __pycache__/
 my_tests/
 .vscode/
 plan.MD
+prometheus/grafana_token
