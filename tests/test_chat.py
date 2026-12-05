@@ -306,3 +306,26 @@ def test_non_streaming_reply_records_tokens(monkeypatch, recording_fails):
     assert response.status_code == 200
     assert recorded == [5]
     assert len(llm_calls) == 1
+
+
+def test_ernie_alias_falls_back_when_it_fails(monkeypatch):
+    calls = []
+
+    async def fake_llm(*args, **kwargs):
+        calls.append(kwargs["model"])
+        if "ernie" in kwargs["model"]:
+            raise RuntimeError("provider down")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="backup answer"))],
+        )
+
+    monkeypatch.setattr("app.api.chat.litellm.acompletion", fake_llm)
+
+    response = client.post("/v1/chat", json={"model": "ernie", "message": "Hello"})
+
+    assert response.status_code == 200
+    assert response.json()["fallback_used"] is True
+    assert calls == [
+        "openrouter/baidu/ernie-5.5-flash-preview:free",
+        "openrouter/thinkingmachines/inkling-small",
+    ]

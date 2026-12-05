@@ -142,7 +142,7 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
         await check_tpm_limit(redis, "kevin")
 
     if requested_model:
-        resolved_model = requested_model
+        resolved_model = settings.model_registry.get(requested_model, requested_model)
         routing_strategy = "manual"
         reason = request.reason or "Model specified in request"
     else:
