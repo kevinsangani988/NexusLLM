@@ -33,3 +33,6 @@ class ChatResponse(BaseModel):
     routing_reason: Optional[str] = None
     fallback_used: bool
     cache_type: Literal["exact", "semantic", "none"] = "none"
+    cached: bool = False
+    choices: list[dict] = Field(default_factory=list)
+    usage: dict[str, int] = Field(default_factory=dict)

@@ -4,6 +4,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from app.main import app
+from app.services.router import select_model
 
 client = TestClient(app)
 
@@ -17,6 +18,7 @@ def no_rate_limit(monkeypatch):
 
     monkeypatch.setattr("app.api.chat.check_rpm_limit", allow)
     monkeypatch.setattr("app.api.chat.check_tpm_limit", allow)
+    monkeypatch.setattr("app.api.chat.record_tpm_usage", allow)
 
 
 @pytest.mark.asyncio
@@ -234,3 +236,73 @@ def test_chat_rate_limited(monkeypatch):
     assert response.status_code == 429
     assert response.headers["retry-after"] == "30"
     assert llm_calls == []
+
+
+def test_cache_hit_and_model_reply_share_one_shape(monkeypatch):
+    cached = {"value": None}
+
+    async def exact_lookup(redis, key):
+        return cached["value"]
+
+    async def semantic_miss(model, messages):
+        return None
+
+    async def no_store(*args, **kwargs):
+        return None
+
+    async def fake_llm(*args, **kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="fake answer"))],
+            usage=SimpleNamespace(prompt_tokens=2, completion_tokens=3, total_tokens=5),
+        )
+
+    monkeypatch.setattr("app.api.chat.get_cached_response", exact_lookup)
+    monkeypatch.setattr("app.api.chat.lookup_semantic_cache", semantic_miss)
+    monkeypatch.setattr("app.api.chat.set_cached_completion", no_store)
+    monkeypatch.setattr("app.api.chat.litellm.acompletion", fake_llm)
+
+    body = {"model": "ollama_chat/qwen2.5:1.5b", "message": "Hello", "temperature": 0.1}
+    miss = client.post("/v1/chat", json=body).json()
+    cached["value"] = "fake answer"
+    hit = client.post("/v1/chat", json=body).json()
+
+    assert miss.keys() == hit.keys()
+    assert miss["response"] == hit["response"] == "fake answer"
+    assert (miss["cached"], hit["cached"]) == (False, True)
+    assert miss["routing_strategy"] == hit["routing_strategy"] == "manual"
+    assert miss["usage"]["total_tokens"] == 5
+
+
+@pytest.mark.parametrize("length", [1, 29, 30, 31, 99, 100, 101])
+def test_router_handles_every_length(length):
+    assert select_model("a" * length)["model"]
+
+
+@pytest.mark.parametrize("recording_fails", [False, True])
+def test_non_streaming_reply_records_tokens(monkeypatch, recording_fails):
+    recorded = []
+    llm_calls = []
+
+    async def fake_record(redis, api_key, tokens):
+        recorded.append(tokens)
+        if recording_fails:
+            raise RuntimeError("redis broke")
+
+    async def fake_llm(*args, **kwargs):
+        llm_calls.append(kwargs["model"])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="fake answer"))],
+            usage=SimpleNamespace(prompt_tokens=2, completion_tokens=3, total_tokens=5),
+        )
+
+    monkeypatch.setattr("app.api.chat.record_tpm_usage", fake_record)
+    monkeypatch.setattr("app.api.chat.litellm.acompletion", fake_llm)
+
+    response = client.post(
+        "/v1/chat",
+        json={"model": "ollama_chat/qwen2.5:1.5b", "message": "Hello", "temperature": 0.7},
+    )
+
+    assert response.status_code == 200
+    assert recorded == [5]
+    assert len(llm_calls) == 1

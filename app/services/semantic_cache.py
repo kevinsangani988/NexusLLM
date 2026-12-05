@@ -4,6 +4,7 @@ from redisvl.query.filter import Tag
 from redisvl.utils.vectorize import HFTextVectorizer
 from redis.exceptions import RedisError
 from app.logger import logger
+import asyncio
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -29,10 +30,12 @@ async def lookup_semantic_cache(model: str, messages: list[dict]) -> str | None:
     if not prompt:
         return None
     try:
+        vector = await asyncio.to_thread(vectorizer.embed, prompt) 
         hits = await semantic_cache.acheck(
-            prompt=prompt,
-            filter_expression=(Tag("model") == model),
-        )
+        prompt=prompt,
+        vector=vector,
+        filter_expression=(Tag("model") == model),
+)
         if hits:
             return hits[0]["response"]
     except RedisError:

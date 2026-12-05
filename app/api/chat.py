@@ -90,6 +90,37 @@ async def set_cached_completion(redis: Redis | None, cache_key: str | None, text
     if model and messages and text:
         await store_semantic_cache(model, messages, text)
 
+def build_chat_response(
+    *,
+    request_id: str,
+    model: str,
+    text: str,
+    routing_strategy: str,
+    routing_reason: str,
+    fallback_used: bool = False,
+    cache_type: str = "none",
+    usage=None,
+) -> ChatResponse:
+    """Build the single response shape used by every non-streaming reply."""
+    token_counts = {}
+    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+        token_counts[name] = value or 0
+
+    return ChatResponse(
+        request_id=request_id,
+        model=model,
+        response=text,
+        routing_strategy=routing_strategy,
+        routing_reason=routing_reason,
+        fallback_used=fallback_used,
+        cache_type=cache_type,
+        cached=cache_type != "none",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": text}}],
+        usage=token_counts,
+    )
+
+
 @router.post("/v1/chat")
 async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis)):
     request_id = str(uuid.uuid4())
@@ -98,7 +129,6 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
     temperature = request.temperature
     use_cache = temperature <= 0.2
     requested_model = request.model
-    reason = request.reason
 
     messages = (
         [{"role": "user", "content": request.message}]
@@ -110,10 +140,14 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
         await check_rpm_limit(redis, "kevin")
         await check_tpm_limit(redis, "kevin")
 
-    resolved_model = requested_model
-    if not resolved_model:
+    if requested_model:
+        resolved_model = requested_model
+        routing_strategy = "manual"
+        reason = request.reason or "Model specified in request"
+    else:
         model_info = select_model(request.message or "")
         resolved_model = model_info["model"]
+        routing_strategy = "auto"
         reason = model_info["reason"]
 
     with tracer.start_as_current_span("model_router") as router_span:
@@ -171,12 +205,14 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
         logger.info(f"Cache hit for request_id: {request_id}, model: {resolved_model}")
 
         if not request.stream:
-            return {
-                "model": resolved_model,
-                "choices": [{"message": {"role": "assistant", "content": cached_response}}],
-                "cached": True,
-                "cache_type": cache_type,
-            }
+            return build_chat_response(
+                request_id=request_id,
+                model=resolved_model,
+                text=cached_response,
+                routing_strategy=routing_strategy,
+                routing_reason=reason,
+                cache_type=cache_type,
+            )
 
         async def cached_sse():
             yield f"data: {json.dumps({'choices': [{'delta': {'content': cached_response}}]})}\n\n"
@@ -253,23 +289,26 @@ async def chat_endpoint(request: ChatRequest, redis: Redis = Depends(get_redis))
                 if temperature <= 0.2 and text:
                     await set_cached_completion(redis, cache_key, text, model=candidate, messages=messages)
 
-                if hasattr(resp, "model_dump"):
-                    resp_dict = resp.model_dump()
-                elif isinstance(resp, dict):
-                    resp_dict = resp
-                else:
-                    resp_dict = {
-                        "choices": [{"message": {"role": "assistant", "content": text}}],
-                        "model": candidate,
-                    }
-
-                resp_dict["request_id"] = request_id
-                resp_dict["response"] = text
-                resp_dict["fallback_used"] = fallback_used
-                resp_dict["routing_strategy"] = request.routing_strategy
-                resp_dict["routing_reason"] = reason
-                resp_dict["cache_type"] = cache_type
-                return resp_dict
+                usage = resp.get("usage") if isinstance(resp, dict) else getattr(resp, "usage", None)
+                total_tokens = (
+                    usage.get("total_tokens") if isinstance(usage, dict) else getattr(usage, "total_tokens", None)
+                )
+                if redis is not None and total_tokens:
+                    try:
+                        await record_tpm_usage(redis, "kevin", total_tokens)
+                    except Exception:
+                        # The model already answered: a bookkeeping error must not trigger a fallback.
+                        logger.warning(f"Could not record token usage for request_id: {request_id}", exc_info=True)
+                return build_chat_response(
+                    request_id=request_id,
+                    model=candidate,
+                    text=text or "",
+                    routing_strategy=routing_strategy,
+                    routing_reason=reason,
+                    fallback_used=fallback_used,
+                    cache_type=cache_type,
+                    usage=usage,
+                )
 
             except Exception as exc:
                 last_err = exc
